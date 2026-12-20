@@ -35,7 +35,9 @@ macOS may ask whether Twofold can access removable volumes. Allow it, or drives 
 
 While background sync is on, Twofold shows an icon in the menu bar: a checkmark when your
 pairs are in sync, circling arrows while syncing, a warning triangle when something needs a
-look, and ⇄ while it waits for folders to be connected. Its menu lists each pair's last sync
+look, and ⇄ while it waits for folders to be connected. While a sync runs it shows the
+percentage next to the icon, and the menu shows the phase (scanning, comparing, copying), how
+much is done, the time left and the file being copied. The menu lists each pair's last sync
 and has Sync Now, Open Twofold, Open Logs and Turn Off Background Sync. Hide the icon with the
 **Menu bar icon** checkbox (or `menu_bar = false`).
 

@@ -1,6 +1,6 @@
 [package]
 name = "twofold"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "Two-way folder and drive mirroring for macOS, with a small settings app (Unison inside)"
 license = "MIT"

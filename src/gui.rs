@@ -108,6 +108,14 @@ impl App {
                 });
                 folder_row(ui, "A", &mut pair.a);
                 folder_row(ui, "B", &mut pair.b);
+                if let Some(s) = self.status.pairs.get(&pair.name).filter(|s| s.state == "syncing") {
+                    if let Some(pct) = s.percent {
+                        ui.add(egui::ProgressBar::new(pct as f32 / 100.0).text(&s.message));
+                    }
+                    if !s.detail.is_empty() {
+                        ui.label(RichText::new(&s.detail).weak().small());
+                    }
+                }
             });
             ui.add_space(6.0);
         }
@@ -209,12 +217,14 @@ fn status_label(ui: &mut egui::Ui, status: Option<&config::PairStatus>) {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if self.refreshed.elapsed() >= Duration::from_secs(2) {
+        let syncing = self.status.pairs.values().any(|s| s.state == "syncing");
+        let every = Duration::from_secs(if syncing { 1 } else { 2 });
+        if self.refreshed.elapsed() >= every {
             self.status = Status::load();
             self.running = service::running();
             self.refreshed = Instant::now();
         }
-        ui.ctx().request_repaint_after(Duration::from_secs(2));
+        ui.ctx().request_repaint_after(every);
 
         egui::Panel::top("header").show(ui, |ui| {
             ui.add_space(6.0);

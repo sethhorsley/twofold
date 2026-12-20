@@ -117,6 +117,12 @@ pub struct PairStatus {
     pub state: String,
     pub message: String,
     pub at: String,
+    /// While copying: how far along, 0-100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+    /// While syncing: what it's doing right now, e.g. "Copying Movies/a.mov".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
 }
 
 impl Status {

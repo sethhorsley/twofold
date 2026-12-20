@@ -2,6 +2,7 @@ mod config;
 mod daemon;
 mod gui;
 mod menubar;
+mod progress;
 
 use std::process::{Command, ExitCode};
 
@@ -41,7 +42,14 @@ fn main() -> ExitCode {
                 println!("No status yet. Is the background service on?");
             }
             for (name, s) in status.pairs {
-                println!("{name}: {} ({}, {})", s.message, s.state, s.at);
+                if s.state == "syncing" {
+                    println!("{name}: {}", s.message);
+                    if !s.detail.is_empty() {
+                        println!("  {}", s.detail);
+                    }
+                } else {
+                    println!("{name}: {} ({}, {})", s.message, s.state, s.at);
+                }
             }
         }
         Some("-h" | "--help" | "help") => println!("{USAGE}"),

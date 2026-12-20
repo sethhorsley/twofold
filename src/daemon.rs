@@ -2,14 +2,15 @@
 //! wait until both folders exist, sync, then watch both with FSEvents and sync again after a
 //! quiet period. Reloads itself when the config file or its own binary changes.
 use crate::config::{self, Config, Pair, PairStatus, Status, DEFAULT_IGNORES};
+use crate::progress::Progress;
 use notify::{RecursiveMode, Watcher};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{mpsc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -162,24 +163,39 @@ fn sync(p: &Pair, why: &str, notify: bool) {
         notify_user(&p.name, &format!("Syncing ({why})…"));
     }
 
-    let out = OpenOptions::new().create(true).append(true).open(&log);
     let mut cmd = Command::new(unison_bin());
     cmd.arg(&p.a)
         .arg(&p.b)
-        .args(["-batch", "-auto", "-times", "-rsrc", "false", "-ui", "text", "-silent", "-logfile"])
+        .args(["-batch", "-auto", "-times", "-rsrc", "false", "-ui", "text", "-logfile"])
         .arg(&log)
-        .env("UNISON", config::support_dir().join("unison"));
+        .env("UNISON", config::support_dir().join("unison"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for pattern in DEFAULT_IGNORES.iter().map(|s| s.to_string()).chain(p.ignore.iter().cloned()) {
         cmd.arg("-ignore").arg(pattern);
-    }
-    if let Ok(f) = out {
-        cmd.stdout(f.try_clone().map(Stdio::from).unwrap_or(Stdio::null())).stderr(Stdio::from(f));
     }
     let code = match cmd.spawn() {
         Ok(mut child) => {
             // keep the Mac awake for as long as this unison runs
             let _ = Command::new("caffeinate").args(["-i", "-w", &child.id().to_string()]).spawn();
-            child.wait().ok().and_then(|s| s.code())
+            let live = Arc::new(Mutex::new(Progress::new()));
+            let readers = read_output(&mut child, &live, log.clone());
+            let mut shown = Progress::default();
+            let code = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status.code(),
+                    Ok(None) => {}
+                    Err(_) => break None,
+                }
+                let now_progress = live.lock().unwrap().clone();
+                if now_progress != shown {
+                    set_progress(&p.name, &now_progress);
+                    shown = now_progress;
+                }
+                thread::sleep(Duration::from_millis(500));
+            };
+            readers.into_iter().for_each(|r| drop(r.join()));
+            code
         }
         Err(e) => {
             append(&log, &format!("can't start unison ({}): {e}\n", unison_bin().display()));
@@ -209,8 +225,56 @@ pub fn unison_bin() -> PathBuf {
 
 fn set_status(name: &str, state: &str, message: &str) {
     let mut s = STATUS.lock().unwrap();
-    s.pairs.insert(name.into(), PairStatus { state: state.into(), message: message.into(), at: now() });
+    s.pairs.insert(name.into(), PairStatus { state: state.into(), message: message.into(), at: now(), ..Default::default() });
     s.save();
+}
+
+fn set_progress(name: &str, progress: &Progress) {
+    let mut s = STATUS.lock().unwrap();
+    let entry = s.pairs.entry(name.into()).or_default();
+    entry.state = "syncing".into();
+    entry.message = progress.summary.clone();
+    entry.percent = progress.percent;
+    entry.detail = progress.detail.clone();
+    s.save();
+}
+
+/// Feed unison's stdout (split on \r too: the progress line is rewritten in place) and stderr
+/// into `live`. stderr lines also go to the log, except the per-item lines unison's own
+/// logfile already has.
+fn read_output(child: &mut std::process::Child, live: &Arc<Mutex<Progress>>, log: PathBuf) -> Vec<thread::JoinHandle<()>> {
+    let mut handles = vec![];
+    if let Some(mut out) = child.stdout.take() {
+        let live = live.clone();
+        handles.push(thread::spawn(move || {
+            let (mut buf, mut seg) = ([0u8; 8192], Vec::new());
+            while let Ok(n) = out.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                for &b in &buf[..n] {
+                    if b == b'\r' || b == b'\n' {
+                        live.lock().unwrap().stdout_segment(&String::from_utf8_lossy(&seg));
+                        seg.clear();
+                    } else {
+                        seg.push(b);
+                    }
+                }
+            }
+        }));
+    }
+    if let Some(err) = child.stderr.take() {
+        let live = live.clone();
+        handles.push(thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                live.lock().unwrap().stderr_line(&line);
+                if !line.starts_with("[BGN]") && !line.starts_with("[END]") {
+                    append(&log, &format!("{line}\n"));
+                }
+            }
+        }));
+    }
+    handles
 }
 
 fn notify_user(pair: &str, body: &str) {

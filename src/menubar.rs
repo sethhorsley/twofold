@@ -8,14 +8,15 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSImage, NSMenu, NSMenuItem, NSStatusBar,
     NSStatusItem, NSVariableStatusItemLength,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer};
 use std::cell::RefCell;
 use std::process::Command;
 
 pub struct Ivars {
     item: Retained<NSStatusItem>,
     tick: Box<dyn Fn()>,
-    shown: RefCell<String>,
+    symbol: RefCell<&'static str>,
+    info: RefCell<Vec<Retained<NSMenuItem>>>,
 }
 
 define_class!(
@@ -70,28 +71,59 @@ impl MenuBar {
     fn refresh(&self) {
         let status = crate::daemon::status_snapshot();
         let (symbol, headline) = summary(&status);
-        let key = format!("{symbol}{headline}{status:?}");
-        if *self.ivars().shown.borrow() == key {
-            return;
-        }
+        let percent = status.pairs.values().filter_map(|s| s.percent).min();
+        let headline = match percent {
+            Some(p) => format!("{headline} {p}%"),
+            None => headline.to_string(),
+        };
         let mtm = self.mtm();
-        if let Some(button) = self.ivars().item.button(mtm) {
-            let desc = NSString::from_str(&format!("Twofold: {headline}"));
-            match NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(symbol), Some(&desc)) {
-                Some(img) => {
-                    img.setTemplate(true);
-                    button.setImage(Some(&img));
+        let iv = self.ivars();
+
+        if *iv.symbol.borrow() != symbol {
+            if let Some(button) = iv.item.button(mtm) {
+                let desc = NSString::from_str("Twofold");
+                match NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(symbol), Some(&desc)) {
+                    Some(img) => {
+                        img.setTemplate(true);
+                        button.setImage(Some(&img));
+                    }
+                    None => button.setTitle(&NSString::from_str("⇄")), // symbol missing on this macOS
                 }
-                None => button.setTitle(&NSString::from_str("⇄")), // symbol missing on this macOS
             }
-            button.setToolTip(Some(&desc));
+            *iv.symbol.borrow_mut() = symbol;
+        }
+        if let Some(button) = iv.item.button(mtm) {
+            if iv.symbol.borrow().len() > 0 && button.image().is_some() {
+                // percentage next to the icon while copying
+                button.setTitle(&NSString::from_str(&percent.map(|p| format!(" {p}%")).unwrap_or_default()));
+            }
+            button.setToolTip(Some(&NSString::from_str(&format!("Twofold: {headline}"))));
         }
 
-        let menu = NSMenu::new(mtm);
-        menu.addItem(&self.menu_item(&format!("Twofold: {headline}"), None));
+        // info lines: the headline, then per pair its status and (while syncing) what it's doing
+        let mut lines = vec![format!("Twofold: {headline}")];
         for (name, s) in &status.pairs {
             let time = s.at.get(11..16).unwrap_or(&s.at);
-            menu.addItem(&self.menu_item(&format!("{name}: {} · {time}", s.message), None));
+            lines.push(if s.state == "syncing" { format!("{name}: {}", s.message) } else { format!("{name}: {} · {time}", s.message) });
+            if !s.detail.is_empty() {
+                lines.push(format!("    {}", shorten(&s.detail, 60)));
+            }
+        }
+        // Same number of lines: retitle them in place, which also updates an open menu.
+        // Otherwise build a new menu.
+        let mut info = iv.info.borrow_mut();
+        if info.len() == lines.len() {
+            for (item, line) in info.iter().zip(&lines) {
+                item.setTitle(&NSString::from_str(line));
+            }
+            return;
+        }
+        let menu = NSMenu::new(mtm);
+        info.clear();
+        for line in &lines {
+            let item = self.menu_item(line, None);
+            menu.addItem(&item);
+            info.push(item);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&self.menu_item("Sync Now", Some(sel!(syncNow:))));
@@ -99,8 +131,7 @@ impl MenuBar {
         menu.addItem(&self.menu_item("Open Logs", Some(sel!(openLogs:))));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&self.menu_item("Turn Off Background Sync", Some(sel!(turnOff:))));
-        self.ivars().item.setMenu(Some(&menu));
-        *self.ivars().shown.borrow_mut() = key;
+        iv.item.setMenu(Some(&menu));
     }
 
     /// An item without an action is shown disabled (an info line).
@@ -138,6 +169,16 @@ pub fn summary(status: &Status) -> (&'static str, &'static str) {
     }
 }
 
+/// "Movies/2024/a-very-long-name.mov" -> "Movies/2024/a-ve…ng-name.mov" (keeps both ends).
+fn shorten(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        return s.to_string();
+    }
+    let half = (max - 1) / 2;
+    format!("{}…{}", chars[..half].iter().collect::<String>(), chars[chars.len() - half..].iter().collect::<String>())
+}
+
 /// Bring up the settings window: focus it if it's open, else start it as its own app instance
 /// (not our child, so it survives this service restarting).
 fn open_settings() {
@@ -157,20 +198,20 @@ fn open_settings() {
     }
 }
 
-/// Runs the menu bar on the main thread until the process exits; `tick` runs every 2 seconds.
+/// Runs the menu bar on the main thread until the process exits; `tick` runs every second.
 pub fn run(tick: Box<dyn Fn()>) -> ! {
     let mtm = MainThreadMarker::new().expect("the menu bar must run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-    let bar = MenuBar::alloc(mtm).set_ivars(Ivars { item, tick, shown: RefCell::new(String::new()) });
+    let bar = MenuBar::alloc(mtm).set_ivars(Ivars { item, tick, symbol: RefCell::new(""), info: RefCell::new(vec![]) });
     let bar: Retained<MenuBar> = unsafe { msg_send![super(bar), init] };
     bar.refresh();
     app.setDelegate(Some(ProtocolObject::from_ref(&*bar)));
-    unsafe {
-        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(2.0, &bar, sel!(tick:), None, true);
-    }
+    // common modes: keep ticking while the menu is open, so its progress lines stay live
+    let timer = unsafe { NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(1.0, &bar, sel!(tick:), None, true) };
+    unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
     app.run();
     std::process::exit(0)
 }
@@ -186,6 +227,13 @@ mod tests {
             s.pairs.insert(format!("p{i}"), PairStatus { state: st.to_string(), ..Default::default() });
         }
         s
+    }
+
+    #[test]
+    fn shortens_long_paths_in_the_middle() {
+        assert_eq!(super::shorten("short", 60), "short");
+        let s = super::shorten("Movies/2024/holiday/a-very-long-file-name-here.mov", 21);
+        assert_eq!(s, "Movies/202…e-here.mov");
     }
 
     #[test]
