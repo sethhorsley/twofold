@@ -1,6 +1,7 @@
 mod config;
 mod daemon;
 mod gui;
+mod menubar;
 
 use std::process::{Command, ExitCode};
 
@@ -109,12 +110,15 @@ pub mod service {
         launchctl(&["bootstrap", &domain(), &plist_path().to_string_lossy()])
     }
 
+    /// Removes the plist before booting out: when the service turns itself off, bootout ends
+    /// this process, so nothing after it runs.
     pub fn uninstall() -> Result<(), String> {
-        let _ = launchctl(&["bootout", &format!("{}/{LABEL}", domain())]);
         match std::fs::remove_file(plist_path()) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok(()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
         }
+        let _ = launchctl(&["bootout", &format!("{}/{LABEL}", domain())]);
+        Ok(())
     }
 
     fn launchctl(args: &[&str]) -> Result<(), String> {

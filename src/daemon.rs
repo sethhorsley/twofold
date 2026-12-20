@@ -26,29 +26,27 @@ pub fn run() -> ! {
     let stamps = |paths: &[PathBuf]| paths.iter().map(|p| mtime(p)).collect::<Vec<_>>();
     let started = stamps(&watched);
 
-    match Config::load().and_then(|c| c.validate().map(|_| c)) {
+    let menu_bar = match Config::load().and_then(|c| c.validate().map(|_| c)) {
         Ok(cfg) => {
             let debounce = Duration::from_secs(cfg.debounce_secs.max(1));
             let pairs: Vec<Pair> = cfg.pairs.into_iter().filter(|p| p.enabled).collect();
             eprintln!("{} twofold daemon: {} pair(s)", now(), pairs.len());
-            STATUS.lock().unwrap().pairs.clear();
+            STATUS.lock().unwrap().save(); // clears pairs left over from an older config
             for p in pairs {
                 set_status(&p.name, "waiting", "Waiting for both folders");
                 let notify = cfg.notify;
                 thread::spawn(move || pair_loop(p, notify, debounce));
             }
-            STATUS.lock().unwrap().save();
+            cfg.menu_bar
         }
         Err(e) => {
             eprintln!("{} twofold daemon: config error, waiting for a fix: {e}", now());
-            let mut s = Status::default();
-            s.pairs.insert("config".into(), PairStatus { state: "error".into(), message: e, at: now() });
-            s.save();
+            set_status("config", "error", &e);
+            true
         }
-    }
+    };
 
-    loop {
-        thread::sleep(POLL);
+    let reload = move || {
         if stamps(&watched) != started {
             let _quiesce = GATE.write().unwrap();
             eprintln!("{} twofold daemon: config or binary changed, reloading", now());
@@ -56,7 +54,29 @@ pub fn run() -> ! {
             eprintln!("twofold daemon: reload failed: {err}");
             std::process::exit(1);
         }
+    };
+    if menu_bar {
+        crate::menubar::run(Box::new(reload));
     }
+    loop {
+        thread::sleep(POLL);
+        reload();
+    }
+}
+
+pub fn status_snapshot() -> Status {
+    STATUS.lock().unwrap().clone()
+}
+
+/// Turn off background sync from inside the service: wait for running syncs, then remove the
+/// launchd agent (which ends this process).
+pub fn stop_service() {
+    thread::spawn(|| {
+        let _quiesce = GATE.write().unwrap();
+        if let Err(e) = crate::service::uninstall() {
+            eprintln!("twofold daemon: can't turn off: {e}");
+        }
+    });
 }
 
 fn pair_loop(p: Pair, notify: bool, debounce: Duration) {

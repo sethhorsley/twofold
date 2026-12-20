@@ -134,6 +134,7 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.cfg.notify, "Notifications");
+            ui.checkbox(&mut self.cfg.menu_bar, "Menu bar icon");
             ui.label("Wait after changes:");
             ui.add(egui::DragValue::new(&mut self.cfg.debounce_secs).range(1..=3600).suffix(" s"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -24,13 +24,15 @@ pub struct Config {
     pub notify: bool,
     /// Wait this many seconds after the last file change before syncing.
     pub debounce_secs: u64,
+    /// Show the status icon in the menu bar while background sync is on.
+    pub menu_bar: bool,
     #[serde(rename = "pair")]
     pub pairs: Vec<Pair>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { notify: true, debounce_secs: 30, pairs: vec![] }
+        Config { notify: true, debounce_secs: 30, menu_bar: true, pairs: vec![] }
     }
 }
 
@@ -190,7 +192,7 @@ mod tests {
         let back: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
         assert_eq!(back, c);
         let minimal: Config = toml::from_str("[[pair]]\nname='x'\na='/a'\nb='/b'\n").unwrap();
-        assert!(minimal.notify && minimal.debounce_secs == 30 && minimal.pairs[0].enabled);
+        assert!(minimal.notify && minimal.menu_bar && minimal.debounce_secs == 30 && minimal.pairs[0].enabled);
     }
 
     #[test]
