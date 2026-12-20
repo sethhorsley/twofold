@@ -64,8 +64,8 @@ fn pair_loop(p: Pair, notify: bool, debounce: Duration) {
         while !both(&p) {
             thread::sleep(POLL);
         }
-        sync(&p, "folders connected", notify);
 
+        // watch before the first sync, so changes made while it runs aren't missed
         let (tx, rx) = mpsc::channel();
         let mut watcher = match notify::recommended_watcher(tx) {
             Ok(w) => w,
@@ -78,7 +78,8 @@ fn pair_loop(p: Pair, notify: bool, debounce: Duration) {
         }
 
         let mut last_trigger = mtime(&config::trigger_path());
-        let mut dirty_since: Option<Instant> = None;
+        sync(&p, "folders connected", notify);
+        let mut dirty_since = changed_during_sync(&rx);
         loop {
             match rx.recv_timeout(POLL) {
                 Ok(Ok(ev)) if ev.paths.iter().any(|p| relevant(p)) => dirty_since = Some(Instant::now()),
@@ -96,13 +97,22 @@ fn pair_loop(p: Pair, notify: bool, debounce: Duration) {
             // ponytail: a folder that never goes quiet never syncs; add a max-wait if that bites
             if manual || dirty_since.is_some_and(|t| t.elapsed() >= debounce) {
                 sync(&p, if manual { "sync requested" } else { "files changed" }, notify);
-                // drop the events our own copying produced
-                thread::sleep(Duration::from_secs(2));
-                while rx.try_recv().is_ok() {}
-                dirty_since = None;
+                dirty_since = changed_during_sync(&rx);
             }
         }
     }
+}
+
+/// Events that arrived while a sync ran are either our own copying or new changes; we can't
+/// tell them apart, so any relevant one schedules another sync (a no-op if they were ours).
+/// ponytail: one extra rescan after each sync that changed something; skip paths named in
+/// unison's log if rescans get slow
+fn changed_during_sync(rx: &mpsc::Receiver<notify::Result<notify::Event>>) -> Option<Instant> {
+    let mut changed = false;
+    while let Ok(ev) = rx.try_recv() {
+        changed |= ev.is_ok_and(|ev| ev.paths.iter().any(|p| relevant(p)));
+    }
+    changed.then(Instant::now)
 }
 
 fn both(p: &Pair) -> bool {
