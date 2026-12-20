@@ -20,9 +20,6 @@ app: nothing else to install.
 brew install sethhorsley/tap/twofold
 ```
 
-The app isn't notarized yet, so the first time you open it macOS says it can't verify it.
-Open **System Settings > Privacy & Security** and click **Open Anyway**.
-
 ## Use
 
 1. Open Twofold, click **+ Add pair**, give it a name and choose folder A and folder B.
