@@ -1,0 +1,19 @@
+[package]
+name = "twofold"
+version = "0.1.0"
+edition = "2024"
+description = "Two-way folder and drive mirroring for macOS, with a small settings app (Unison inside)"
+license = "MIT"
+repository = "https://github.com/sethhorsley/twofold"
+
+[profile.release]
+strip = true
+lto = true
+
+[dependencies]
+chrono = "0.4.46"
+eframe = "0.38.1"
+notify = "9.0.1"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"

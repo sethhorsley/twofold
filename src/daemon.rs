@@ -1,0 +1,225 @@
+//! The background service (`twofold daemon`, run by launchd). One thread per enabled pair:
+//! wait until both folders exist, sync, then watch both with FSEvents and sync again after a
+//! quiet period. Reloads itself when the config file or its own binary changes.
+use crate::config::{self, Config, Pair, PairStatus, Status, DEFAULT_IGNORES};
+use notify::{RecursiveMode, Watcher};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{mpsc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+const POLL: Duration = Duration::from_secs(5);
+
+/// Syncs hold a read lock; a reload takes the write lock, so it waits for running syncs to
+/// finish and stops new ones from starting before it replaces the process.
+static GATE: RwLock<()> = RwLock::new(());
+static STATUS: Mutex<Status> = Mutex::new(Status { pairs: std::collections::BTreeMap::new() });
+
+pub fn run() -> ! {
+    let exe = std::env::current_exe().expect("current_exe");
+    let watched = [config::config_path(), exe.clone()];
+    let stamps = |paths: &[PathBuf]| paths.iter().map(|p| mtime(p)).collect::<Vec<_>>();
+    let started = stamps(&watched);
+
+    match Config::load().and_then(|c| c.validate().map(|_| c)) {
+        Ok(cfg) => {
+            let debounce = Duration::from_secs(cfg.debounce_secs.max(1));
+            let pairs: Vec<Pair> = cfg.pairs.into_iter().filter(|p| p.enabled).collect();
+            eprintln!("{} twofold daemon: {} pair(s)", now(), pairs.len());
+            STATUS.lock().unwrap().pairs.clear();
+            for p in pairs {
+                set_status(&p.name, "waiting", "Waiting for both folders");
+                let notify = cfg.notify;
+                thread::spawn(move || pair_loop(p, notify, debounce));
+            }
+            STATUS.lock().unwrap().save();
+        }
+        Err(e) => {
+            eprintln!("{} twofold daemon: config error, waiting for a fix: {e}", now());
+            let mut s = Status::default();
+            s.pairs.insert("config".into(), PairStatus { state: "error".into(), message: e, at: now() });
+            s.save();
+        }
+    }
+
+    loop {
+        thread::sleep(POLL);
+        if stamps(&watched) != started {
+            let _quiesce = GATE.write().unwrap();
+            eprintln!("{} twofold daemon: config or binary changed, reloading", now());
+            let err = Command::new(&exe).arg("daemon").exec();
+            eprintln!("twofold daemon: reload failed: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn pair_loop(p: Pair, notify: bool, debounce: Duration) {
+    loop {
+        while !both(&p) {
+            thread::sleep(POLL);
+        }
+        sync(&p, "folders connected", notify);
+
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = match notify::recommended_watcher(tx) {
+            Ok(w) => w,
+            Err(e) => return set_status(&p.name, "error", &format!("Can't watch folders: {e}")),
+        };
+        if let Err(e) = [&p.a, &p.b].iter().try_for_each(|r| watcher.watch(Path::new(r), RecursiveMode::Recursive)) {
+            set_status(&p.name, "error", &format!("Can't watch folders: {e}"));
+            thread::sleep(Duration::from_secs(60));
+            continue;
+        }
+
+        let mut last_trigger = mtime(&config::trigger_path());
+        let mut dirty_since: Option<Instant> = None;
+        loop {
+            match rx.recv_timeout(POLL) {
+                Ok(Ok(ev)) if ev.paths.iter().any(|p| relevant(p)) => dirty_since = Some(Instant::now()),
+                Err(RecvTimeoutError::Disconnected) => break,
+                _ => {}
+            }
+            if !both(&p) {
+                set_status(&p.name, "waiting", "Waiting for both folders");
+                break;
+            }
+            let trigger = mtime(&config::trigger_path());
+            let manual = trigger != last_trigger;
+            last_trigger = trigger;
+            // dirty_since moves forward on every event, so a long copy finishes before we sync.
+            // ponytail: a folder that never goes quiet never syncs; add a max-wait if that bites
+            if manual || dirty_since.is_some_and(|t| t.elapsed() >= debounce) {
+                sync(&p, if manual { "sync requested" } else { "files changed" }, notify);
+                // drop the events our own copying produced
+                thread::sleep(Duration::from_secs(2));
+                while rx.try_recv().is_ok() {}
+                dirty_since = None;
+            }
+        }
+    }
+}
+
+fn both(p: &Pair) -> bool {
+    Path::new(&p.a).is_dir() && Path::new(&p.b).is_dir()
+}
+
+/// False for macOS bookkeeping files and Unison's own temp files, which change on their own.
+pub fn relevant(path: &Path) -> bool {
+    !path.components().any(|c| {
+        let c = c.as_os_str().to_string_lossy();
+        c.starts_with("._")
+            || c.starts_with(".unison.")
+            || matches!(
+                c.as_ref(),
+                ".DS_Store" | ".Spotlight-V100" | ".fseventsd" | ".Trashes" | ".TemporaryItems" | ".DocumentRevisions-V100"
+            )
+    })
+}
+
+fn sync(p: &Pair, why: &str, notify: bool) {
+    let _gate = GATE.read().unwrap();
+    let log = config::log_path(&p.name);
+    let _ = std::fs::create_dir_all(config::log_dir());
+    append(&log, &format!("=== {} sync start ({why})\n", now()));
+    set_status(&p.name, "syncing", &format!("Syncing ({why})"));
+    if notify {
+        notify_user(&p.name, &format!("Syncing ({why})…"));
+    }
+
+    let out = OpenOptions::new().create(true).append(true).open(&log);
+    let mut cmd = Command::new(unison_bin());
+    cmd.arg(&p.a)
+        .arg(&p.b)
+        .args(["-batch", "-auto", "-times", "-rsrc", "false", "-ui", "text", "-silent", "-logfile"])
+        .arg(&log)
+        .env("UNISON", config::support_dir().join("unison"));
+    for pattern in DEFAULT_IGNORES.iter().map(|s| s.to_string()).chain(p.ignore.iter().cloned()) {
+        cmd.arg("-ignore").arg(pattern);
+    }
+    if let Ok(f) = out {
+        cmd.stdout(f.try_clone().map(Stdio::from).unwrap_or(Stdio::null())).stderr(Stdio::from(f));
+    }
+    let code = match cmd.spawn() {
+        Ok(mut child) => {
+            // keep the Mac awake for as long as this unison runs
+            let _ = Command::new("caffeinate").args(["-i", "-w", &child.id().to_string()]).spawn();
+            child.wait().ok().and_then(|s| s.code())
+        }
+        Err(e) => {
+            append(&log, &format!("can't start unison ({}): {e}\n", unison_bin().display()));
+            None
+        }
+    };
+    let (state, msg) = match code {
+        Some(0) => ("ok", "In sync"),
+        Some(1) => ("conflict", "Synced, but some conflicting files were skipped (see log)"),
+        _ => ("error", "Sync failed (see log)"),
+    };
+    append(&log, &format!("=== {} {msg}\n", now()));
+    set_status(&p.name, state, msg);
+    if notify {
+        notify_user(&p.name, msg);
+    }
+}
+
+/// The unison shipped inside Twofold.app (next to this binary), else one on PATH (dev builds).
+pub fn unison_bin() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("unison")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("unison"))
+}
+
+fn set_status(name: &str, state: &str, message: &str) {
+    let mut s = STATUS.lock().unwrap();
+    s.pairs.insert(name.into(), PairStatus { state: state.into(), message: message.into(), at: now() });
+    s.save();
+}
+
+fn notify_user(pair: &str, body: &str) {
+    // text goes in as argv, so quotes in folder names can't break the script
+    let _ = Command::new("osascript")
+        .args(["-e", "on run argv", "-e"])
+        .arg("display notification (item 2 of argv) with title \"Twofold\" subtitle (item 1 of argv)")
+        .args(["-e", "end run", pair, body])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn append(path: &Path, line: &str) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn mtime(path: &Path) -> Option<SystemTime> {
+    File::open(path).and_then(|f| f.metadata()).and_then(|m| m.modified()).ok()
+}
+
+pub fn now() -> String {
+    chrono::Local::now().format("%F %T").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relevant;
+    use std::path::Path;
+
+    #[test]
+    fn ignores_bookkeeping_files() {
+        assert!(relevant(Path::new("/Volumes/BK/Movies/a.mov")));
+        assert!(relevant(Path::new("/Volumes/BK/.config/x"))); // other dotfiles still count
+        assert!(!relevant(Path::new("/Volumes/BK/Movies/.DS_Store")));
+        assert!(!relevant(Path::new("/Volumes/BK/.Spotlight-V100/Store-V2/x")));
+        assert!(!relevant(Path::new("/Volumes/BK/Movies/._a.mov")));
+        assert!(!relevant(Path::new("/Volumes/BK/Movies/.unison.a.mov.123.unison.tmp")));
+    }
+}
