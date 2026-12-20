@@ -217,6 +217,9 @@ fn status_label(ui: &mut egui::Ui, status: Option<&config::PairStatus>) {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         let syncing = self.status.pairs.values().any(|s| s.state == "syncing");
         let every = Duration::from_secs(if syncing { 1 } else { 2 });
         if self.refreshed.elapsed() >= every {
